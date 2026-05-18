@@ -1,0 +1,692 @@
+---
+title: "When Dog Meets Perro: Tracing Meaning Across Transformer Layers"
+description: "A visual experiment testing whether multilingual transformer representations shift from clustering by language to clustering by meaning across layers."
+author: "Tomer Zipori"
+date: 2026-05-18
+categories: [code, analysis, Machine Learning, NLP, embeddings]
+execute:
+  warning: false
+  message: false
+  cache: false
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    toc-location: right
+    code-fold: true
+jupyter: python3
+editor: visual
+---
+
+# The puzzle
+
+The words *dog*, *perro*, *chien*, and *כלב* look nothing alike. They come from different languages, different writing systems, and different linguistic histories. But they point to roughly the same concept.
+
+If a multilingual model understands these words, where does that equivalence appear?
+
+The simple story would be: early transformer layers represent surface form and language, while later layers represent meaning. The more careful version is weaker and more interesting: language identity, syntax, token identity, and meaning can all be present at the same time, but their visibility in the representation space may change with depth.
+
+That gives us a testable question:
+
+> When a multilingual transformer processes translated sentences, do hidden-state representations shift from clustering by language to clustering by meaning as we move through the layers?
+
+# Setup
+
+I will use `xlm-roberta-base`, a multilingual encoder model from the XLM-RoBERTa family. It is not a modern instruction-tuned chatbot. I use it here because it is multilingual, inspectable, compact enough for a blog-post experiment, and easy to run with Hugging Face `transformers`.
+
+Layer 0 below is the embedding output. Layers 1 through 12 are the transformer blocks.
+
+```{python}
+#| label: setup
+import numpy as np
+import os
+import pandas as pd
+import matplotlib.pyplot as plt
+import torch
+
+from IPython.display import Markdown, display
+from matplotlib.lines import Line2D
+from transformers import AutoModel, AutoTokenizer
+from transformers.utils import logging as hf_logging
+
+hf_logging.set_verbosity_error()
+hf_logging.disable_progress_bar()
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+
+np.random.seed(42)
+torch.manual_seed(42)
+```
+
+# A small translated sentence set
+
+The data are deliberately small and inspectable: 24 concrete concepts, each written as a short sentence in English, Spanish, French, and Hebrew. This is not a benchmark. It is a controlled toy dataset for asking whether one geometry makes language or meaning more visible at different layers.
+
+```{python}
+#| label: data
+concepts = {
+    "dog": {
+        "en": "The dog is sleeping.",
+        "es": "El perro duerme.",
+        "fr": "Le chien dort.",
+        "he": "הכלב ישן.",
+    },
+    "cat": {
+        "en": "The cat is on the chair.",
+        "es": "El gato está en la silla.",
+        "fr": "Le chat est sur la chaise.",
+        "he": "החתול על הכיסא.",
+    },
+    "water": {
+        "en": "I drink cold water.",
+        "es": "Bebo agua fría.",
+        "fr": "Je bois de l'eau froide.",
+        "he": "אני שותה מים קרים.",
+    },
+    "bread": {
+        "en": "The bread is fresh.",
+        "es": "El pan está fresco.",
+        "fr": "Le pain est frais.",
+        "he": "הלחם טרי.",
+    },
+    "city": {
+        "en": "The city is very busy.",
+        "es": "La ciudad está muy ocupada.",
+        "fr": "La ville est très animée.",
+        "he": "העיר עסוקה מאוד.",
+    },
+    "house": {
+        "en": "The house has a red door.",
+        "es": "La casa tiene una puerta roja.",
+        "fr": "La maison a une porte rouge.",
+        "he": "לבית יש דלת אדומה.",
+    },
+    "book": {
+        "en": "She is reading a book.",
+        "es": "Ella lee un libro.",
+        "fr": "Elle lit un livre.",
+        "he": "היא קוראת ספר.",
+    },
+    "music": {
+        "en": "The music is loud.",
+        "es": "La música está fuerte.",
+        "fr": "La musique est forte.",
+        "he": "המוזיקה חזקה.",
+    },
+    "child": {
+        "en": "The child is laughing.",
+        "es": "El niño se ríe.",
+        "fr": "L'enfant rit.",
+        "he": "הילד צוחק.",
+    },
+    "car": {
+        "en": "The car is moving quickly.",
+        "es": "El coche se mueve rápido.",
+        "fr": "La voiture avance vite.",
+        "he": "המכונית נוסעת מהר.",
+    },
+    "tree": {
+        "en": "The tree is tall.",
+        "es": "El árbol es alto.",
+        "fr": "L'arbre est grand.",
+        "he": "העץ גבוה.",
+    },
+    "sun": {
+        "en": "The sun is bright.",
+        "es": "El sol brilla.",
+        "fr": "Le soleil brille.",
+        "he": "השמש זורחת.",
+    },
+    "moon": {
+        "en": "The moon is above us.",
+        "es": "La luna está sobre nosotros.",
+        "fr": "La lune est au-dessus de nous.",
+        "he": "הירח מעלינו.",
+    },
+    "doctor": {
+        "en": "The doctor helped the patient.",
+        "es": "El médico ayudó al paciente.",
+        "fr": "Le médecin a aidé le patient.",
+        "he": "הרופא עזר למטופל.",
+    },
+    "school": {
+        "en": "The school opens early.",
+        "es": "La escuela abre temprano.",
+        "fr": "L'école ouvre tôt.",
+        "he": "בית הספר נפתח מוקדם.",
+    },
+    "fire": {
+        "en": "The fire is warm.",
+        "es": "El fuego está caliente.",
+        "fr": "Le feu est chaud.",
+        "he": "האש חמה.",
+    },
+    "river": {
+        "en": "The river flows slowly.",
+        "es": "El río fluye lentamente.",
+        "fr": "La rivière coule lentement.",
+        "he": "הנהר זורם לאט.",
+    },
+    "mountain": {
+        "en": "The mountain is covered with snow.",
+        "es": "La montaña está cubierta de nieve.",
+        "fr": "La montagne est couverte de neige.",
+        "he": "ההר מכוסה בשלג.",
+    },
+    "phone": {
+        "en": "The phone is ringing.",
+        "es": "El teléfono suena.",
+        "fr": "Le téléphone sonne.",
+        "he": "הטלפון מצלצל.",
+    },
+    "chair": {
+        "en": "The chair is empty.",
+        "es": "La silla está vacía.",
+        "fr": "La chaise est vide.",
+        "he": "הכיסא ריק.",
+    },
+    "bird": {
+        "en": "The bird is flying.",
+        "es": "El pájaro vuela.",
+        "fr": "L'oiseau vole.",
+        "he": "הציפור עפה.",
+    },
+    "flower": {
+        "en": "The flower is yellow.",
+        "es": "La flor es amarilla.",
+        "fr": "La fleur est jaune.",
+        "he": "הפרח צהוב.",
+    },
+    "door": {
+        "en": "The door is open.",
+        "es": "La puerta está abierta.",
+        "fr": "La porte est ouverte.",
+        "he": "הדלת פתוחה.",
+    },
+    "sea": {
+        "en": "The sea is calm.",
+        "es": "El mar está tranquilo.",
+        "fr": "La mer est calme.",
+        "he": "הים רגוע.",
+    },
+}
+
+records = []
+for concept, translations in concepts.items():
+    for language, sentence in translations.items():
+        records.append(
+            {
+                "concept": concept,
+                "language": language,
+                "sentence": sentence,
+            }
+        )
+
+df = pd.DataFrame(records)
+df.head(12)
+```
+
+# Extracting layer-wise sentence vectors
+
+Transformer embeddings are not fixed meanings. A sentence has a representation at every layer, and each layer rewrites the previous one. I will extract all hidden states and mean-pool over non-padding, non-special tokens to get one vector per sentence per layer.
+
+```{python}
+#| label: model
+model_name = "xlm-roberta-base"
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+model = AutoModel.from_pretrained(model_name, output_hidden_states=True)
+model.to(device)
+model.eval()
+
+device
+```
+
+```{python}
+#| label: embeddings
+encoded = tokenizer(
+    df["sentence"].tolist(),
+    padding=True,
+    truncation=True,
+    return_tensors="pt",
+    return_special_tokens_mask=True,
+)
+
+special_tokens_mask = encoded.pop("special_tokens_mask")
+encoded = {key: value.to(device) for key, value in encoded.items()}
+content_mask = encoded["attention_mask"] * (1 - special_tokens_mask.to(device))
+
+with torch.no_grad():
+    outputs = model(**encoded)
+
+layer_vectors = []
+mask = content_mask.unsqueeze(-1)
+
+for layer_state in outputs.hidden_states:
+    pooled = (layer_state * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
+    layer_vectors.append(pooled.cpu().numpy())
+
+all_vectors = np.stack(layer_vectors, axis=1)
+all_vectors.shape
+```
+
+The resulting array has shape:
+
+``` text
+sentences x layers x hidden_dimensions
+```
+
+# Defining the comparison
+
+For every layer, I compare all pairs of sentences and split them into three useful groups:
+
+| pair type | definition | example |
+|------------------------|------------------------|------------------------|
+| same language | same language, different concept | "The dog is sleeping." vs. "The bread is fresh." |
+| same concept | same concept, different language | "The dog is sleeping." vs. "El perro duerme." |
+| baseline | different language, different concept | "The dog is sleeping." vs. "Je bois de l'eau froide." |
+
+Then I compute two above-baseline scores:
+
+``` text
+language_score = mean_similarity(same_language) - mean_similarity(baseline)
+meaning_score  = mean_similarity(same_concept)  - mean_similarity(baseline)
+```
+
+High `language_score` means same-language sentences are unusually close. High `meaning_score` means translations of the same concept are unusually close.
+
+```{python}
+#| label: helpers
+def normalize_rows(X):
+    norms = np.linalg.norm(X, axis=1, keepdims=True)
+    return X / np.clip(norms, 1e-12, None)
+
+
+def cosine_similarity_matrix(X):
+    X_norm = normalize_rows(X)
+    return X_norm @ X_norm.T
+
+
+def cosine_silhouette(X, labels):
+    labels = np.asarray(labels)
+    X_norm = normalize_rows(X)
+    distances = 1 - X_norm @ X_norm.T
+    distances = np.clip(distances, 0, 2)
+    np.fill_diagonal(distances, 0)
+
+    unique_labels = np.unique(labels)
+    values = []
+
+    for i, label in enumerate(labels):
+        same_group = labels == label
+        same_group[i] = False
+
+        if same_group.sum() == 0:
+            values.append(0)
+            continue
+
+        a = distances[i, same_group].mean()
+        b = min(
+            distances[i, labels == other_label].mean()
+            for other_label in unique_labels
+            if other_label != label
+        )
+        values.append((b - a) / max(a, b) if max(a, b) > 0 else 0)
+
+    return float(np.mean(values))
+
+
+def pca_2d(X):
+    centered = X - X.mean(axis=0, keepdims=True)
+    _, _, vh = np.linalg.svd(centered, full_matrices=False)
+    return centered @ vh[:2].T
+
+
+def format_layer_runs(layers):
+    if len(layers) == 0:
+        return "no layers"
+
+    runs = []
+    start = previous = layers[0]
+
+    for layer in layers[1:]:
+        if layer == previous + 1:
+            previous = layer
+            continue
+        runs.append((start, previous))
+        start = previous = layer
+
+    runs.append((start, previous))
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+```
+
+```{python}
+#| label: scores
+languages = df["language"].to_numpy()
+concept_labels = df["concept"].to_numpy()
+n_sentences = len(df)
+n_layers = all_vectors.shape[1]
+
+upper_triangle = np.triu(np.ones((n_sentences, n_sentences), dtype=bool), k=1)
+same_language = languages[:, None] == languages[None, :]
+same_concept = concept_labels[:, None] == concept_labels[None, :]
+
+pair_masks = {
+    "same_language": upper_triangle & same_language & ~same_concept,
+    "same_concept": upper_triangle & same_concept & ~same_language,
+    "baseline": upper_triangle & ~same_language & ~same_concept,
+}
+
+score_rows = []
+silhouette_rows = []
+
+for layer in range(n_layers):
+    X = all_vectors[:, layer, :]
+    similarities = cosine_similarity_matrix(X)
+    means = {
+        pair_type: float(similarities[mask].mean())
+        for pair_type, mask in pair_masks.items()
+    }
+
+    score_rows.append(
+        {
+            "layer": layer,
+            **means,
+            "language_score": means["same_language"] - means["baseline"],
+            "meaning_score": means["same_concept"] - means["baseline"],
+        }
+    )
+
+    silhouette_rows.extend(
+        [
+            {
+                "layer": layer,
+                "grouping": "language",
+                "silhouette": cosine_silhouette(X, languages),
+            },
+            {
+                "layer": layer,
+                "grouping": "concept",
+                "silhouette": cosine_silhouette(X, concept_labels),
+            },
+        ]
+    )
+
+scores = pd.DataFrame(score_rows)
+silhouettes = pd.DataFrame(silhouette_rows)
+
+scores[
+    [
+        "layer",
+        "same_language",
+        "same_concept",
+        "baseline",
+        "language_score",
+        "meaning_score",
+    ]
+].round(3)
+```
+
+# Pairwise similarity results
+
+```{python}
+#| label: score-plot
+#| fig-cap: "Same-language and same-concept similarity above the different-language, different-concept baseline."
+#| fig-width: 8
+#| fig-height: 5
+fig, ax = plt.subplots(figsize=(8, 5))
+
+ax.plot(
+    scores["layer"],
+    scores["language_score"],
+    marker="o",
+    label="Language clustering",
+)
+ax.plot(
+    scores["layer"],
+    scores["meaning_score"],
+    marker="o",
+    label="Meaning clustering",
+)
+ax.axhline(0, linestyle="--", linewidth=1)
+
+ax.set_title("Language vs. meaning clustering across layers")
+ax.set_xlabel("Layer")
+ax.set_ylabel("Cosine similarity above baseline")
+ax.legend()
+
+plt.show()
+```
+
+```{python}
+#| label: score-summary
+#| echo: false
+embedding_row = scores.loc[scores["layer"] == 0].iloc[0]
+transformer_scores = scores.loc[scores["layer"] > 0]
+meaning_peak_after_embedding = transformer_scores.loc[
+    transformer_scores["meaning_score"].idxmax()
+]
+language_peak = scores.loc[scores["language_score"].idxmax()]
+crossover_layers = scores.loc[
+    scores["meaning_score"] > scores["language_score"], "layer"
+].astype(int).tolist()
+
+display(
+    Markdown(
+        f"""
+In this run, the embedding layer is strongly language-clustered:
+`language_score = {embedding_row["language_score"]:.3f}` and
+`meaning_score = {embedding_row["meaning_score"]:.3f}`.
+
+The simple story starts to become only partly true after the first few layers.
+The meaning score is higher than the language score at layer(s)
+{format_layer_runs(crossover_layers)}. If we ignore layer 0, where surface
+form dominates, the meaning score peaks at layer
+{int(meaning_peak_after_embedding["layer"])}
+(`meaning_score = {meaning_peak_after_embedding["meaning_score"]:.3f}`).
+"""
+    )
+)
+```
+
+This is not a clean "language disappears, meaning takes over" result. The embedding layer is dominated by language and script. In the middle transformer layers, translated sentences describing the same concept become more similar than same-language sentences about different concepts, relative to the baseline. But the effect is modest, and it does not imply that language information is gone.
+
+One more detail matters: by the final layer, all three average cosine similarities are very high. That makes the above-baseline differences small. In other words, the final layer is not automatically the most interpretable semantic layer.
+
+# Silhouette scores
+
+The pairwise score asks whether selected pair types are closer than a baseline. A silhouette score asks a related but stricter clustering question: are points with the same label closer to each other than to points with different labels?
+
+Here I compute cosine-distance silhouettes twice per layer: once using language labels and once using concept labels.
+
+```{python}
+#| label: silhouette-table
+silhouettes.pivot(
+    index="layer",
+    columns="grouping",
+    values="silhouette",
+).reset_index().round(3)
+```
+
+```{python}
+#| label: silhouette-plot
+#| fig-cap: "Cosine-distance silhouette scores by language and by concept."
+#| fig-width: 8
+#| fig-height: 5
+fig, ax = plt.subplots(figsize=(8, 5))
+
+for grouping, group_df in silhouettes.groupby("grouping"):
+    ax.plot(
+        group_df["layer"],
+        group_df["silhouette"],
+        marker="o",
+        label=grouping.capitalize(),
+    )
+
+ax.axhline(0, linestyle="--", linewidth=1)
+ax.set_title("Silhouette scores across layers")
+ax.set_xlabel("Layer")
+ax.set_ylabel("Silhouette score using cosine distance")
+ax.legend()
+
+plt.show()
+```
+
+```{python}
+#| label: silhouette-summary
+#| echo: false
+silhouette_wide = silhouettes.pivot(
+    index="layer",
+    columns="grouping",
+    values="silhouette",
+).reset_index()
+
+language_silhouette_peak = silhouette_wide.loc[
+    silhouette_wide["language"].idxmax()
+]
+concept_silhouette_peak = silhouette_wide.loc[
+    silhouette_wide["concept"].idxmax()
+]
+concept_positive_layers = silhouette_wide.loc[
+    silhouette_wide["concept"] > 0, "layer"
+].astype(int).tolist()
+
+display(
+    Markdown(
+        f"""
+The silhouette scores make the result more cautious. Language clustering peaks
+at layer {int(language_silhouette_peak["layer"])}
+(`silhouette = {language_silhouette_peak["language"]:.3f}`), while concept
+clustering is positive only at layer(s) {format_layer_runs(concept_positive_layers)}
+and peaks at layer {int(concept_silhouette_peak["layer"])}
+(`silhouette = {concept_silhouette_peak["concept"]:.3f}`).
+"""
+    )
+)
+```
+
+This is the main reason I would not overclaim. The pairwise score says semantic equivalence becomes more visible in the middle layers. The silhouette score says language remains geometrically visible, and concept clusters are only moderately separated.
+
+# PCA snapshots
+
+The quantitative scores should carry the evidential weight. Still, a two-dimensional projection can make the layer-wise story easier to see.
+
+The plots below use eight concepts to reduce clutter. Color marks concept; marker shape marks language. PCA can distort high-dimensional geometry, so I treat these as intuition rather than proof.
+
+```{python}
+#| label: pca-plot
+#| fig-cap: "PCA snapshots for selected concepts. Color marks concept; marker shape marks language."
+#| fig-width: 11
+#| fig-height: 8
+selected_concepts = [
+    "dog",
+    "water",
+    "city",
+    "book",
+    "doctor",
+    "river",
+    "phone",
+    "sea",
+]
+selected_layers = [0, 2, 6, 12]
+
+plot_df = df[df["concept"].isin(selected_concepts)].copy()
+plot_indices = plot_df.index.to_numpy()
+
+color_values = plt.cm.tab10(np.linspace(0, 1, len(selected_concepts)))
+concept_colors = dict(zip(selected_concepts, color_values))
+language_markers = {"en": "o", "es": "s", "fr": "^", "he": "D"}
+
+fig, axes = plt.subplots(2, 2, figsize=(11, 8))
+axes = axes.ravel()
+
+for ax, layer in zip(axes, selected_layers):
+    coords = pca_2d(all_vectors[plot_indices, layer, :])
+
+    for point_id, (_, row) in enumerate(plot_df.iterrows()):
+        ax.scatter(
+            coords[point_id, 0],
+            coords[point_id, 1],
+            color=concept_colors[row["concept"]],
+            marker=language_markers[row["language"]],
+            edgecolor="black",
+            linewidth=0.4,
+            s=55,
+        )
+
+    ax.set_title(f"Layer {layer}")
+    ax.set_xlabel("PC1")
+    ax.set_ylabel("PC2")
+
+concept_handles = [
+    Line2D(
+        [0],
+        [0],
+        marker="o",
+        color="w",
+        markerfacecolor=concept_colors[concept],
+        markeredgecolor="black",
+        label=concept,
+        markersize=7,
+    )
+    for concept in selected_concepts
+]
+
+language_handles = [
+    Line2D(
+        [0],
+        [0],
+        marker=marker,
+        color="black",
+        linestyle="None",
+        label=language,
+        markersize=7,
+    )
+    for language, marker in language_markers.items()
+]
+
+fig.legend(
+    handles=concept_handles,
+    title="Concept",
+    loc="center right",
+    bbox_to_anchor=(1.13, 0.62),
+)
+fig.legend(
+    handles=language_handles,
+    title="Language",
+    loc="center right",
+    bbox_to_anchor=(1.12, 0.26),
+)
+
+fig.suptitle("Representation snapshots across layers", y=1.02)
+plt.tight_layout(rect=[0, 0, 0.86, 1])
+plt.show()
+```
+
+The PCA views are consistent with the quantitative result, but not perfectly clean. Layer 0 is visibly shaped by language and script. The middle layers make some cross-language concept groupings easier to see. By the final layer, the projection is less useful as a semantic map.
+
+# What I take from this
+
+The hypothesis was:
+
+> Early layers will show stronger language clustering; middle or later layers will show stronger meaning clustering.
+
+This experiment supports a weaker version. Early representations are very language-heavy. Middle representations make translated meanings more visible, especially in the pairwise similarity score. But language remains present, and the concept silhouette scores are modest. The model does not erase language; it carries language and meaning together in a changing geometry.
+
+That is a better conclusion than the cartoon version. Multilingual representations are not a single fixed "meaning vector." They are repeatedly rewritten, and different kinds of information become more or less easy to see depending on layer, metric, and projection.
+
+# Caveats
+
+There are several reasons to keep the interpretation narrow:
+
+1.  The dataset is small and hand-written.
+2.  The sentences are simple, and some translations are only approximate semantic matches.
+3.  XLM-R uses subword tokenization, and different languages split very differently.
+4.  Mean pooling is simple and transparent, but it is not the only way to get sentence vectors.
+5.  Transformer spaces are anisotropic, so cosine similarities can be high across many unrelated examples.
+6.  PCA is a lossy two-dimensional projection of a high-dimensional geometry.
+7.  XLM-RoBERTa is an encoder model trained with a masked-language objective, not a chat model.
+8.  "Early = syntax, late = meaning" is too simplistic. The final layer can mix semantic information with whatever helps the training objective.
+
+The main lesson is not that multilingual models become language-free. They do not. A better question is how language and meaning coexist in the same vector space, and how their visibility changes with depth.
